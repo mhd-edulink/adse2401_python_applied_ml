@@ -61,6 +61,7 @@ Workflow implemented in this script
 # ==============================================================================================
 from __future__ import annotations
 import matplotlib
+from pip._vendor.webencodings import labels
 
 matplotlib.use('Agg')
 # Noninteractive backend:reliable for headless execution, automated marking, and machines without
@@ -130,6 +131,7 @@ class MatchedPair:
 # ==============================================================================================
 def set_random_seed(seed: int = RANDOM_SEED) -> np.random.Generator:
     return np.random.default_rng(seed=seed)
+
 
 # ==============================================================================================
 # 3. Synthetic Data Generation
@@ -343,6 +345,290 @@ def explore_dataset(student_data: pd.DataFrame) -> None:
         "internet access than non-participants. This is the visible "
         "signature of selection bias.\n"
     )
+
+
+# ==============================================================================================
+# 4.
+# ==============================================================================================
+def estimate_propensity_scores(student_data: pd.DataFrame) -> pd.DataFrame:
+    print("=" * 78)
+    print("STEP 3: ESTIMATING & ATTACHING PROPENSUBAILITY SCORES")
+    print("=" * 78)
+
+    features = student_data[COVARIATE_COLUMNS].to_numpy()
+    treatment_labels = student_data["programme_participation"].to_numpy()
+
+    propensity_model = LogisticRegression(max_iter=1000)
+    propensity_model.fit(features, treatment_labels)
+
+    student_data = student_data.copy()
+    student_data["propensity_score"] = propensity_model.predict_proba(features)[:, 1]
+
+    print(f"Logistic regression fitted using the covariates: "
+          f"{', '.join(COVARIATE_COLUMNS)}")
+    print(f"Each student now has a propensity score between 0 and 1, "
+          f"representing their estiamted probability of enrolling in the "
+          f"programme given their characteristics.\n")
+
+    return student_data
+
+
+# ==============================================================================================
+# 5. Manual Nearest Neighbour Matching
+# ==============================================================================================
+def perform_matching(
+        student_data: pd.DataFrame,
+        caliper: float | None = 0.5
+) -> tuple[pd.DataFrame, list[MatchedPair]]:
+    print("=" * 78)
+    print("STEP 5: MANUAL ONE-TO-ONE NEAREST NEIGHBOUR MATCHING")
+    print("=" * 78)
+
+    treated_students = student_data[
+        student_data["programme_participation"] == 1
+        ].sort_values("propensity_score")
+    control_students = student_data[student_data["programme_participation"] == 0]
+
+    available_control_indices = set(control_students.index)
+    control_scores = control_students["propensity_score"].to_numpy()["propensity_score"]
+
+    matched_pairs: list[MatchedPair] = []
+
+    for treated_index, treated_row in treated_students.iterrows():
+        if not available_control_indices.issubset(treated_row.index):
+            break  # No control student remain to match against
+
+        # Restrict the search to controls not yet used in a match
+        remaining_Scores = control_scores.loc[list(available_control_indices)]
+        score_differences = (remaining_Scores - treated_row["propensity_score"]).__abs__()
+        best_control_index = score_differences.idxmin()
+        best_difference = score_differences.loc[best_control_index]
+
+        if caliper is not None and best_difference > caliper:
+            continue  # No sufficiently close control available: skip
+
+        matched_pairs.append(
+            MatchedPair(
+                treated_index=treated_index,
+                control_index=best_control_index,
+                propensity_score_difference=float(best_difference),
+            )
+        )
+        available_control_indices.remove(best_control_index)
+
+    matched_treated_indices = [paid.treated_index for paid in matched_pairs]
+    matched_control_indices = [paid.control_index for paid in matched_pairs]
+
+    matched_data = pd.concat([
+        student_data.loc[matched_treated_indices],
+        student_data.loc[matched_control_indices]
+    ]).copy()
+
+    print(f"Treated students available for matchig: {len(treated_students)}")
+    print(f"Successfully matched pairs: {len(matched_pairs)}")
+    print(f"Unmatched treated students (no sufficiently similar control): "
+          f"{len(treated_students) - len(matched_pairs)}\n")
+
+    return matched_data, matched_pairs
+
+
+# ==============================================================================================
+# 6. Covariate Balance and Standardised Mean Differences
+# ==============================================================================================
+def calculate_standardised_mean_difference(
+        treated_values: pd.Series,
+        control_values: pd.Series,
+) -> float:
+    treated_mean = treated_values.mean()
+    pooled_standard_deviation = np.sqrt(
+        (treated_values.var() + control_values.var()) / 2.0
+    )
+
+    if pooled_standard_deviation == 0:
+        return 0.0
+    return float((treated_mean - control_values) / pooled_standard_deviation)
+
+
+def evaluated_covariate_balance(
+        student_data: pd.DataFrame,
+        covariate_columns: list[str] = COVARIATE_COLUMNS,
+) -> pd.DataFrame:
+    treated_group = student_data[student_data["programme_participation"] == 1]
+    control_group = student_data[student_data["programme_participation"] == 0]
+
+    balance_records = {
+        covariate: calculate_standardised_mean_difference(
+            treated_group[covariate], control_group[covariate]
+        )
+        for covariate in covariate_columns
+    }
+
+    return pd.DataFrame.from_dict(balance_records, orient="index", columns=["standardise_mean_difference"])
+
+
+# ==============================================================================================
+# 7. Treatement Effect Estimation
+# ==============================================================================================
+# def estimate_att(student_data: pd.DataFrame, mathed_data: pd.DataFrame) -> dict[str]:
+
+
+# ==============================================================================================
+# 8. Visualisation
+# ==============================================================================================
+def _save_figure(figure: plt.Figure, filename: str) -> None:
+    os.makedirs(OUTPUT_DIRECTORY, exist_ok=True)
+    filepath = os.path.join(OUTPUT_DIRECTORY, filename)
+    figure.savefig(filepath, dpi=150, bbox_inches="tight")
+    plt.close(figure)
+    return filepath
+
+
+def create_visualization(
+        student_data: pd.DataFrame,
+        matched_data: pd.DataFrame,
+        balance_before: pd.DataFrame,
+        balance_after: pd.DataFrame,
+) -> None:
+    print("=" * 78)
+    print("STEP 5, 8, 9, 10: CREATING VISUALISATIONS")
+    print("=" * 78)
+
+    sns.set_theme(style="whitegrid", palette="deep")
+    group_labels = {0: "Control (non-participant)", 1: "Treat (participant)"}
+    saved_paths: list[str] = []
+
+    # --- Figure 1: Propensity Score Distributions ---
+    figure, axis = plt.subplots(figsize=(8, 5))
+    for group_value, group_label in group_labels.items():
+        sns.kdeplot(
+            data=student_data[student_data["programme_participation"] == group_value],
+            x="propensity_score",
+            fill=True,
+            alpha=0.5,
+            label=group_label,
+            ax=axis,
+        )
+    axis.set_title("Figure 1: Propensity Score Distribution by Treatment Group")
+    axis.set_xlabel("Estimated Propensity Score")
+    axis.set_ylabel("Density")
+    axis.legend()
+    saved_paths.append(_save_figure(figure, "01_propensity_score_distribution.png"))
+
+    # --- Figure 2: GPA Versus Propensity Score ---
+    figure, axis = plt.subplots(figsize=(8, 5))
+    sns.scatterplot(
+        data=student_data,
+        x="previous_gpa",
+        y="propensity_score",
+        hue="programme_participation",
+        palette={0: "tab:orange", 1: "tab:blue"},
+        alpha=0.6,
+        ax=axis,
+    )
+
+    axis.set_title("Figure 2: Previous GPA versus Propensity Score")
+    axis.set_xlabel("Previous GPA")
+    axis.set_ylabel("Estimate Propensity Score")
+    handles, _ = axis.get_legend_handles_labels()
+    axis.legend(handles, list(group_labels.values()), title="Group")
+    saved_paths.append(_save_figure(figure, "02_gpa_propensity_score.png"))
+
+    # --- Figure 3: Examination scores before mtchign ---
+    figure, axis = plt.subplots(figsize=(8, 5))
+    sns.boxplot(
+        data=student_data,
+        x="programme_participation",
+        y="final_exam_score",
+        ax=axis,
+    )
+    axis.set_xticks([0, 1])
+    axis.set_xticklabels(list(group_labels.values()))
+    axis.set_title("Figure 3: Examination Scores Before Matching")
+    axis.set_xlabel("")
+    axis.set_ylabel("Final Examination Score")
+    saved_paths.append(_save_figure(figure, "03_exam_scores_before_matching.png"))
+
+    # --- Figure 4: Examination scores after matching ---
+    figure, axis = plt.subplots(figsize=(8, 5))
+    sns.boxplot(
+        data=matched_data,
+        x="programme_participation",
+        y="final_exam_score",
+        ax=axis,
+    )
+    axis.set_xticks([0, 1])
+    axis.set_xticklabels(list(group_labels.values()))
+    axis.set_title("Figure 4: Examination Scores After Matching")
+    axis.set_xlabel("")
+    axis.set_ylabel("Final Examination Score")
+    saved_paths.append(_save_figure(figure, "04_exam_scores_after_matching.png"))
+
+    # --- Figure 5 & 6: Covariate balance (group means) ---
+    for figure_number, (dataset, state_label, filename) in enumerate(
+            [
+                (student_data, "BEFORE MATCHING", "05_covariate_balance_before.png"),
+                (matched_data, "AFTER MATCHING", "06_covariate_balance_after.png"),
+            ],
+            start=5,
+    ):
+        group_means = (
+            dataset[COVARIATE_COLUMNS + ["programme_participation"]].
+            groupby("programme_participation").
+            mean()
+        )
+        # Re-scale each covariate to 0-1 purely for visual comparability on
+        # one shared bar chart; the underlying SMD table (Figures 7) uses
+        # the true, unscaled units.
+        rescaled_means = (group_means - group_means.min()) / (
+                group_means.max() - group_means.min()
+        )
+        figure, axis = plt.subplots(figsize=(9, 5))
+        rescaled_means.T.plot(kind="bar", ax=axis)
+        axis.set_title(f"Figure {figure_number}: Covariate Balance {stage_label}")
+        axis.set_xlabel("Covariate (min-max scaled for display)")
+        axis.set_ylabel("Scaled group mean")
+        axis.legend(list(group_labels.values()), title="Group")
+        plt.setp(axis.get_xticklabels(), rotation=30, ha="right")
+        saved_paths.append(_save_figure(figure, filename))
+
+    # --- Figure 7: Love Plot (SMD before and after matching) ---
+    love_plot_data = pd.DataFrame(
+        {
+            "Before matching": balance_before["standardised_mean_difference"],
+            "After matching": balance_after["standardised_mean_difference"],
+        }
+    ).sort_values(by="Before matching")
+
+    figure, axis = plt.subplots(figsize=(8, 5))
+    y_positions = np.range(len(love_plot_data))
+    axis.scatter(
+        love_plot_data["Before matching"], y_positions, label="Before matching",
+        color="tab:red", s=60,
+    )
+    axis.scatter(
+        love_plot_data["After matching"], y_positions, label="After matching",
+        color="tab:blue", s=60,
+    )
+
+    for y_position, (_, row) in zip(y_positions, love_plot_data.iterrows()):
+        axis.plot(
+            [row["Before matching"], row["Before matching"]],
+            [y_position, y_position],
+            color="grey",
+            linewidth=1,
+            zorder=0,
+        )
+
+    axis.axvline(0.1, color="black", linestyle="--", linewidth=1, label="SMD = 0.10 threshold")
+    axis.axvline(0.1, color="black", linestyle="--", linewidth=1)
+    axis.set_yticks([0, 1])
+    axis.set_yticklabels(love_plot_data.index)
+    axis.set_xlabel("Standardised Mean Difference")
+    axis.set_title("Figure 7: Love Plot - Covariate Balance and After Matching")
+    axis.legend()
+    saved_paths.append(_save_figure(figure, "07_love_plot_smd.png"))
+
+    # --- Figure 8: KDE of matched examination scores ---
 
 
 # ==============================================================================================
