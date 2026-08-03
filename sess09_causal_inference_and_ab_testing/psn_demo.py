@@ -89,7 +89,9 @@ NUMBER_OF_STUDENTS: int = 800
 MIN_AGE: int = 17
 MAX_AGE: int = 30
 MIN_INCOME_INDEX: int = 1
-MINT_GPA: float = 0.5
+MAX_INCOME_INDEX: int = 10
+MIN_GPA: float = 0.5
+MAX_GPA: float = 4.0
 MIN_ATTENDANCE: float = 40.0
 MAX_ATTENDANCE: float = 100.0
 MIN_STUDY_HOURS: float = 0.0
@@ -114,8 +116,8 @@ COVARIATE_COLUMNS: list[str] = [
     "attendance_percentage",
     "study_hours_per_week",
     "household_income_index",
-    "interest_access_numberic",
-    "age"
+    "internet_access_numeric",
+    "age",
 ]
 
 
@@ -390,17 +392,17 @@ def perform_matching(
     control_students = student_data[student_data["programme_participation"] == 0]
 
     available_control_indices = set(control_students.index)
-    control_scores = control_students["propensity_score"].to_numpy()["propensity_score"]
+    control_scores = control_students["propensity_score"]
 
     matched_pairs: list[MatchedPair] = []
 
     for treated_index, treated_row in treated_students.iterrows():
-        if not available_control_indices.issubset(treated_row.index):
+        if not available_control_indices:
             break  # No control student remain to match against
 
         # Restrict the search to controls not yet used in a match
-        remaining_Scores = control_scores.loc[list(available_control_indices)]
-        score_differences = (remaining_Scores - treated_row["propensity_score"]).__abs__()
+        remaining_scores = control_scores.loc[list(available_control_indices)]
+        score_differences = (remaining_scores - treated_row["propensity_score"]).abs()
         best_control_index = score_differences.idxmin()
         best_difference = score_differences.loc[best_control_index]
 
@@ -440,13 +442,18 @@ def calculate_standardised_mean_difference(
         control_values: pd.Series,
 ) -> float:
     treated_mean = treated_values.mean()
+    control_mean = control_values.mean()
+
     pooled_standard_deviation = np.sqrt(
         (treated_values.var() + control_values.var()) / 2.0
     )
 
     if pooled_standard_deviation == 0:
         return 0.0
-    return float((treated_mean - control_values) / pooled_standard_deviation)
+
+    return float(
+        (treated_mean - control_mean) / pooled_standard_deviation
+    )
 
 
 def evaluated_covariate_balance(
@@ -463,13 +470,37 @@ def evaluated_covariate_balance(
         for covariate in covariate_columns
     }
 
-    return pd.DataFrame.from_dict(balance_records, orient="index", columns=["standardise_mean_difference"])
+    return pd.DataFrame.from_dict(balance_records, orient="index", columns=["standardised_mean_difference"])
 
 
 # ==============================================================================================
 # 7. Treatement Effect Estimation
 # ==============================================================================================
-# def estimate_att(student_data: pd.DataFrame, mathed_data: pd.DataFrame) -> dict[str]:
+def estimate_att(student_data: pd.DataFrame, matched_data: pd.DataFrame) -> dict[str, float]:
+    naive_treated_mean = student_data.loc[
+        student_data["programme_participation"] == 1, "final_exam_score"
+    ].mean()
+
+    naive_control_mean = student_data.loc[
+        student_data["programme_participation"] == 0, "final_exam_score"
+    ].mean()
+
+    naive_difference = float(naive_treated_mean - naive_control_mean)
+
+    matched_treated_mean = matched_data.loc[
+        matched_data["programme_participation"] == 1, "final_exam_score"
+    ].mean()
+
+    matched_control_mean = matched_data.loc[
+        matched_data["programme_participation"] == 0, "final_exam_score"
+    ].mean()
+
+    att_after_matching = float(matched_treated_mean - matched_control_mean)
+
+    return {
+        "naive_difference": naive_difference,
+        "att_after_matching": att_after_matching,
+    }
 
 
 # ==============================================================================================
@@ -584,7 +615,7 @@ def create_visualization(
         )
         figure, axis = plt.subplots(figsize=(9, 5))
         rescaled_means.T.plot(kind="bar", ax=axis)
-        axis.set_title(f"Figure {figure_number}: Covariate Balance {stage_label}")
+        axis.set_title(f"Figure {figure_number}: Covariate Balance {state_label}")
         axis.set_xlabel("Covariate (min-max scaled for display)")
         axis.set_ylabel("Scaled group mean")
         axis.legend(list(group_labels.values()), title="Group")
@@ -600,7 +631,7 @@ def create_visualization(
     ).sort_values(by="Before matching")
 
     figure, axis = plt.subplots(figsize=(8, 5))
-    y_positions = np.range(len(love_plot_data))
+    y_positions = np.arange(len(love_plot_data))
     axis.scatter(
         love_plot_data["Before matching"], y_positions, label="Before matching",
         color="tab:red", s=60,
@@ -621,7 +652,7 @@ def create_visualization(
 
     axis.axvline(0.1, color="black", linestyle="--", linewidth=1, label="SMD = 0.10 threshold")
     axis.axvline(0.1, color="black", linestyle="--", linewidth=1)
-    axis.set_yticks([0, 1])
+    axis.set_yticks(y_positions)
     axis.set_yticklabels(love_plot_data.index)
     axis.set_xlabel("Standardised Mean Difference")
     axis.set_title("Figure 7: Love Plot - Covariate Balance and After Matching")
@@ -629,11 +660,227 @@ def create_visualization(
     saved_paths.append(_save_figure(figure, "07_love_plot_smd.png"))
 
     # --- Figure 8: KDE of matched examination scores ---
+    for group_value, group_label in group_labels.items():
+        sns.kdeplot(
+            data=matched_data[
+                matched_data["programme_participation"] == group_value
+                ],
+            x="final_exam_score",
+            fill=True,
+            alpha=0.4,
+            label=group_label,
+            ax=axis,
+        )
+
+    axis.set_title("Figure 8: Distribution of Examination Scores (Matched Group)")
+    axis.set_xlabel("Final Examination Score")
+    axis.set_ylabel("Density")
+    axis.legend()
+    saved_paths.append(_save_figure(figure, "08_matched_exam_score_distribution.png"))
+
+    print(f"Saved: {len(saved_paths)} figures to the '{OUTPUT_DIRECTORY}/' directory")
+    for path in saved_paths:
+        print(f"    - {path}")
+    print()
+
+
+# ==============================================================================================
+# 9. Results Reporting
+# ==============================================================================================
+def print_results(
+        student_data: pd.DataFrame,
+        matched_data: pd.DataFrame,
+        balance_before: pd.DataFrame,
+        balance_after: pd.DataFrame,
+        treatment_effects: dict[str, float],
+) -> None:
+    """Print the full set of console results and interpretation.
+
+    Parameters
+    ----------
+    student_data : pandas.DataFrame
+        The full (unmatched) dataset.
+    matched_data : pandas.DataFrame
+        The matched dataset.
+    balance_before : pandas.DataFrame
+        SMD table for the full dataset.
+    balance_after : pandas.DataFrame
+        SMD table for the matched dataset.
+    treatment_effects : dict[str, float]
+        Dictionary containing ``"naive_difference"`` and
+        ``"att_after_matching"``.
+
+    Returns
+    -------
+    None
+    """
+    print("=" * 78)
+    print("STEP 11-12: RESULTS AND INTERPRETATION")
+    print("=" * 78)
+
+    number_of_students = len(student_data)
+    treatment_count = int(student_data["programme_participation"].sum())
+    control_count = number_of_students - treatment_count
+
+    mean_score_treated_before = student_data.loc[
+        student_data["programme_participation"] == 1, "final_exam_score"
+    ].mean()
+    mean_score_control_before = student_data.loc[
+        student_data["programme_participation"] == 0, "final_exam_score"
+    ].mean()
+    mean_score_treated_after = matched_data.loc[
+        matched_data["programme_participation"] == 1, "final_exam_score"
+    ].mean()
+    mean_score_control_after = matched_data.loc[
+        matched_data["programme_participation"] == 0, "final_exam_score"
+    ].mean()
+
+    print(f"Number of students in the full sample : {number_of_students}")
+    print(f"Treatment group size (full sample)    : {treatment_count}")
+    print(f"Control group size (full sample)       : {control_count}")
+    print(f"Matched pairs                          : {len(matched_data) // 2}")
+    print()
+    print("Average examination scores BEFORE matching:")
+    print(f"  Treated group mean : {mean_score_treated_before:.2f}")
+    print(f"  Control group mean : {mean_score_control_before:.2f}")
+    print()
+    print("Average examination scores AFTER matching:")
+    print(f"  Treated group mean : {mean_score_treated_after:.2f}")
+    print(f"  Control group mean : {mean_score_control_after:.2f}")
+    print()
+    print(
+        "Naive (unadjusted) difference in scores : "
+        f"{treatment_effects['naive_difference']:.2f} marks"
+    )
+    print(
+        "Average Treatment Effect on the Treated (ATT), after matching : "
+        f"{treatment_effects['att_after_matching']:.2f} marks"
+    )
+    print(f"(For reference, the true simulated treatment effect was "
+          f"{TRUE_TREATMENT_EFFECT:.2f} marks.)")
+    print()
+
+    print("Covariate balance (Standardised Mean Difference) BEFORE matching:")
+    print(balance_before.round(3))
+    print()
+    print("Covariate balance (Standardised Mean Difference) AFTER matching:")
+    print(balance_after.round(3))
+    print()
+
+    print("-" * 78)
+    print("INTERPRETATION")
+    print("-" * 78)
+    print(
+        "The naive comparison overstates (or understates) the programme's "
+        "true effect because participants differed systematically from "
+        "non-participants BEFORE the programme even began (see the large "
+        "SMD values before matching above). After matching each "
+        "participant to a non-participant with a similar propensity "
+        "score, the covariate imbalances shrink substantially (see the "
+        "SMD values after matching), and the remaining difference in "
+        "examination scores -- the ATT -- is a more credible estimate of "
+        "the programme's causal effect."
+    )
+    print()
+
+
+def print_educational_summary() -> None:
+    """Print the concluding educational summary for classroom discussion.
+
+    Returns
+    -------
+    None
+    """
+    print("=" * 78)
+    print("EDUCATIONAL SUMMARY")
+    print("=" * 78)
+    print(
+        "1. Why is the naive comparison biased?\n"
+        "   Because students self-selected into the programme based on "
+        "characteristics (GPA, attendance, study hours, income, internet "
+        "access) that ALSO independently affect examination performance. "
+        "The naive difference in means therefore reflects both the "
+        "programme's effect AND these pre-existing differences: this is "
+        "confounding.\n"
+    )
+    print(
+        "2. How does Propensity Score Matching reduce selection bias?\n"
+        "   PSM summarises many observed confounders into a single "
+        "number -- the propensity score -- and pairs each treated "
+        "student with a control student who had a similar probability of "
+        "enrolling. Within matched pairs, treated and control students "
+        "are, on average, comparable on the observed covariates, so the "
+        "remaining outcome difference is attributable more plausibly to "
+        "the treatment itself.\n"
+    )
+    print(
+        "3. Why does PSM only adjust for OBSERVED confounders?\n"
+        "   The propensity score model can only include variables that "
+        "were actually measured and included as predictors. Any "
+        "unmeasured factor that affects both enrolment and examination "
+        "performance (for example, unmeasured motivation, family "
+        "circumstances, or prior tutoring) remains a source of hidden "
+        "bias that PSM cannot detect or correct.\n"
+    )
+    print(
+        "4. Why do Randomised Controlled Trials (RCTs) remain the gold "
+        "standard?\n"
+        "   Randomly assigning students to the programme (e.g. by lottery) "
+        "would make treatment assignment statistically independent of "
+        "ALL student characteristics, observed and unobserved alike. This "
+        "eliminates confounding by design, rather than by post-hoc "
+        "statistical adjustment, which is why RCTs are considered the "
+        "most reliable method for estimating causal effects when they are "
+        "ethically and practically feasible."
+    )
+    print("=" * 78)
 
 
 # ==============================================================================================
 # 3. Main Execution Function
 # ==============================================================================================
+def main() -> None:
+    print("#" * 80)
+    print(f"# PROPENSITY SCORE MATHCING (PSM): A TEACHING DEMONSTRATION")
+    print("# Scenario: Does an optional online learning support programme"
+          "\n# improve final examination scores at EICN")
+    print("#" * 80)
+    print()
+
+    # Step 1: Generate synthetic data.
+    print("#" * 80)
+    print(f"Step 1: GENERATING SYNTHETIC STUDENT DATA")
+    print("#" * 80)
+    random_generator = set_random_seed(RANDOM_SEED)
+    student_data = generate_student_data(random_generator, NUMBER_OF_STUDENTS)
+    print(f"Generated data for {len(student_data)} students\n")
+
+    # Step 2: Expore the dataset
+    explore_dataset(student_data)
+
+    # Step 3 & 4: Estimate and attach propensity scores.
+    student_data = estimate_propensity_scores(student_data)
+
+    # Step 6 & 7: Manual nearest-neighbour matching and matched dataset
+    matched_data, matched_pairs = perform_matching(student_data)
+
+    # Step 8 - 10: Covariate balance before and after matching, plus SMD
+    balance_before = evaluated_covariate_balance(matched_data)
+    balance_after = evaluated_covariate_balance(matched_data)
+
+    # Step 11: Estimated the ATT (and the naive difference, for comparision)
+    treatment_effects = estimate_att(student_data, matched_data)
+
+    # Step 5, 8, 9, 10 (Visual components): Create all figures.
+    create_visualization(student_data, matched_data, balance_before, balance_after)
+
+    # Step 12: Print results, interpretation, and educational summary
+    print_results(student_data, matched_data, balance_before, balance_after, treatment_effects)
+
+    print_educational_summary()
+
+    del matched_pairs  # Retained above only for potential inspection / debugging
+
 
 # ==============================================================================================
 # 4. Run the script by invoking its main method
